@@ -14,16 +14,16 @@ VARIABLES = ("db", "dbx", "kek", "pk")
 KINDS = ("sha1", "sha256", "x509")
 STAGES = ("presented", "authorized", "validated", "applied", "sealed")
 AUTHORITY = {
-    "pk": ("kek", "pk"),
+    "pk": ("pk",),
     "kek": ("pk",),
-    "db": ("db", "kek", "pk"),
+    "db": ("kek", "pk"),
     "dbx": ("kek", "pk"),
 }
 ENTRY_BYTES = {"sha1": 20, "sha256": 32, "x509": None}
 MIN_X509 = 32
 MAX_X509 = 2048
 
-_GUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
+_GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 _HEX = re.compile(r"[0-9a-f]+\Z")
 _ID = re.compile(r"(sha1|sha256|x509):[0-9a-f]+\Z")
 
@@ -48,14 +48,18 @@ def parse_esl(data):
     if not isinstance(entries, (list, tuple)) or not entries:
         raise ValueError("a signature list needs entries")
     clean = []
+    seen = set()
     for item in entries:
         if not isinstance(item, str) or not item or not _HEX.match(item) or len(item) % 2:
             raise ValueError("signature entries must be lowercase hex")
         if kind == "x509":
             if not MIN_X509 * 2 <= len(item) <= MAX_X509 * 2:
                 raise ValueError("x509 entries must be between 32 and 2048 bytes")
-        elif len(item) < ENTRY_BYTES[kind] * 2:
+        elif len(item) != ENTRY_BYTES[kind] * 2:
             raise ValueError("%s entries must be %d bytes" % (kind, ENTRY_BYTES[kind]))
+        if item in seen:
+            raise ValueError("duplicate signature entry")
+        seen.add(item)
         clean.append(item)
     return {"owner": owner, "kind": kind, "entries": clean}
 
@@ -70,7 +74,7 @@ def signature_id(entry):
     value = entry.get("value")
     if not isinstance(value, str) or not value or not _HEX.match(value) or len(value) % 2:
         raise ValueError("signature value must be lowercase hex")
-    return value
+    return "%s:%s" % (kind, value)
 
 
 def authorize(variable, signer):
@@ -92,7 +96,7 @@ def is_revoked(entry, dbx_entries):
     for item in dbx_entries:
         if not isinstance(item, dict):
             raise ValueError("revocation entries must be mappings")
-        if item.get("value") == entry.get("value"):
+        if signature_id(item) == ident:
             return True
     return False
 
@@ -141,25 +145,46 @@ def apply_update(store, update):
     """Return a new store with ``update`` applied."""
     _validate_store(store)
     _validate_update(update)
-    state = store
+    state = copy.deepcopy(store)
     variable = update["variable"]
     timestamp = update["timestamp"]
     if timestamp < store["updated_at"]:
         raise ValueError("update timestamp went backwards")
-    if variable == "dbx" and len(update.get("remove", ())) > 32:
-        raise ValueError("revoked signatures cannot be removed")
-    seen = set(state[variable])
-    for entry in update.get("add", ()):
-        ident = signature_id(entry)
-        if ident in seen:
-            raise ValueError("signature is already present: %s" % ident)
-        state[variable].append(ident)
-        seen.add(ident)
-    for ident in update.get("remove", ()):
-        if ident not in seen:
-            raise ValueError("cannot remove an unknown signature: %s" % ident)
-        state[variable].remove(ident)
-        seen.discard(ident)
+    adds = [signature_id(entry) for entry in update.get("add", ())]
+    removes = list(update.get("remove", ()))
+    if variable == "pk":
+        current = state["pk"]
+        if removes:
+            for ident in removes:
+                if ident != current:
+                    raise ValueError(
+                        "cannot remove an unknown signature: %s" % ident)
+        for ident in adds:
+            if ident == current:
+                raise ValueError("signature is already present: %s" % ident)
+        if removes:
+            state["pk"] = None
+        if adds:
+            state["pk"] = adds[-1]
+    else:
+        if variable == "dbx" and removes:
+            raise ValueError("revoked signatures cannot be removed")
+        existing = set(state[variable])
+        for ident in adds:
+            if ident in existing:
+                raise ValueError("signature is already present: %s" % ident)
+            existing.add(ident)
+        for ident in removes:
+            if ident not in existing:
+                raise ValueError(
+                    "cannot remove an unknown signature: %s" % ident)
+            existing.discard(ident)
+        values = list(state[variable])
+        for ident in adds:
+            values.append(ident)
+        for ident in removes:
+            values.remove(ident)
+        state[variable] = values
     state["updated_at"] = timestamp
     return state
 
@@ -189,7 +214,7 @@ def advance_update(session, stage, payload=None):
     target_index = STAGES.index(stage)
     if target_index <= current_index:
         raise ValueError("update stages only move forward")
-    if target_index < current_index + 1:
+    if target_index != current_index + 1:
         raise ValueError("update stages advance one step at a time")
     state = copy.deepcopy(session)
     if stage == "authorized":
